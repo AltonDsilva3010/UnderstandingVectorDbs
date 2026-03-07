@@ -6,24 +6,25 @@ import { pipeline } from "@xenova/transformers";
 import path from "path";
 import fs from "fs";
 import { v4 as uuidv4 } from "uuid";
+import dotenv from "dotenv";
+import { v2 as cloudinary } from "cloudinary";
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+dotenv.config();
+
+cloudinary.config({
+  cloud_name: process.env.CLOUD_NAME,
+  api_key: process.env.API_KEY,
+  api_secret: process.env.API_SECRET,
+});
 
 // Serve stored images publicly
 app.use("/images", express.static("images"));
 
 // Multer config (store in /images)
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, "images/");
-  },
-  filename: function (req, file, cb) {
-    const uniqueName = uuidv4() + path.extname(file.originalname);
-    cb(null, uniqueName);
-  },
-});
+const storage = multer.memoryStorage();
 const upload = multer({ storage });
 
 const client = new ChromaClient({
@@ -53,11 +54,25 @@ console.log("Chroma collection ready.");
 
 app.post("/upload", upload.single("image"), async (req, res) => {
   try {
-    const filePath = req.file.path;
+    const file = req.file;
 
-    console.log("Uploading:", filePath);
+    if (!file) {
+      return res.status(400).json({ error: "No file uploaded" });
+    }
 
-    const embedding = await createEmbedding(filePath);
+    console.log("Uploading image to Cloudinary...");
+    const base64String = file.buffer.toString("base64");
+    const dataURI = `data:${file.mimetype};base64,${base64String}`;
+
+    const uploadResult = await cloudinary.uploader.upload(dataURI, {
+      folder: "image_demo",
+    });
+
+    const imageUrl = uploadResult.secure_url;
+
+    console.log("Uploaded to:", imageUrl);
+
+    const embedding = await createEmbedding(imageUrl);
 
     const id = uuidv4();
 
@@ -66,8 +81,8 @@ app.post("/upload", upload.single("image"), async (req, res) => {
       embeddings: [embedding],
       metadatas: [
         {
-          path: `http://localhost:3000/${filePath}`,
-          filename: req.file.originalname,
+          path: imageUrl,
+          filename: file.originalname,
         },
       ],
     });
@@ -84,16 +99,22 @@ app.post("/upload", upload.single("image"), async (req, res) => {
 
 app.post("/search", upload.single("image"), async (req, res) => {
   try {
-    const imagePath = req.file.path;
+    const file = req.file;
 
-    const queryEmbedding = await createEmbedding(imagePath);
+    if (!file) {
+      return res.status(400).json({ error: "No image uploaded" });
+    }
+
+    const tempPath = `temp_${uuidv4()}.jpg`;
+    fs.writeFileSync(tempPath, file.buffer);
+    const queryEmbedding = await createEmbedding(tempPath);
 
     const results = await collection.query({
       queryEmbeddings: [queryEmbedding],
       nResults: 5,
     });
 
-    fs.unlinkSync(imagePath); // delete temp query image
+    fs.unlinkSync(tempPath); // delete temp query image
 
     res.json(results.metadatas[0]);
   } catch (err) {
